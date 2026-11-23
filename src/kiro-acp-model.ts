@@ -1595,6 +1595,24 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     return null
   }
 
+  /** Text of user messages sent after the last assistant message (mid-run messages). */
+  private extractMidRunUserText(prompt: LanguageModelV3Prompt): string {
+    let lastAssistant = -1
+    prompt.forEach((m, i) => {
+      if (m.role === "assistant") lastAssistant = i
+    })
+    const texts: string[] = []
+    for (let i = lastAssistant + 1; i < prompt.length; i++) {
+      const m = prompt[i]
+      // OpenCode's synthetic media message carries tool images, not user text.
+      if (m.role !== "user" || isToolMediaMessage(prompt, i)) continue
+      for (const part of m.content) {
+        if (part.type === "text" && part.text) texts.push(part.text)
+      }
+    }
+    return texts.join("\n\n")
+  }
+
   // -------------------------------------------------------------------------
   // Shared stream infrastructure for prompt flows
   // -------------------------------------------------------------------------
@@ -2310,7 +2328,20 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // The prompt carries every earlier round's results too; only the ones this
     // turn is waiting on may be sent or trigger the image follow-up.
-    const toolResults = allToolResults.filter((r) => turn.pendingToolCalls.has(r.toolCallId))
+    let toolResults = allToolResults.filter((r) => turn.pendingToolCalls.has(r.toolCallId))
+
+    // The open ACP turn only receives tool results, so attach any user
+    // messages sent mid-run to the last result or the model never sees them.
+    const midRunText = this.extractMidRunUserText(options.prompt)
+    if (midRunText) {
+      const last = toolResults[toolResults.length - 1]
+      const note = `\n\n<system-reminder>\nThe user sent this message while you were working:\n${midRunText}\n</system-reminder>`
+      toolResults = toolResults.map(r => r !== last ? r : {
+        ...r,
+        result: (r.result ?? "") + note,
+        ...(r.content ? { content: [...r.content, { type: "text" as const, text: note.trimStart() }] } : {}),
+      })
+    }
 
     // Check if any tool results contain images
     const hasImages = toolResults.some(r => r.content?.some(b => b.type === "image"))

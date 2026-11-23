@@ -479,16 +479,19 @@ describe("trailing user messages (#7)", () => {
     "The images follow. Continue the task you were working on from where you left off. Do not start it over.",
   ].join("\n")
 
-  test("image follow-up restates the pending results and does not repeat the user's request", async () => {
+  const midRunNote = (...texts: string[]) =>
+    `\n\n<system-reminder>\nThe user sent this message while you were working:\n${texts.join("\n\n")}\n</system-reminder>`
+
+  test("image follow-up restates the pending results with mid-run user messages, not the user's request", async () => {
     const f = pendingFixture()
     const prompt = requestingGroup()
     await f.send(prompt)
     await f.send([...prompt, call("call1"), result("call1", true), user("appended reminder"), user("appended request")])
     expect(f.calls[1].prompt).toEqual([
-      { type: "text", text: followUpText(["screenshot", "(no text output)"]) },
+      { type: "text", text: followUpText(["screenshot", midRunNote("appended reminder", "appended request").replace(/^\n+/, "")]) },
       { type: "image", data: "image-result", mimeType: "image/png" },
     ])
-    expect(JSON.stringify(f.calls[1].prompt)).not.toContain("request")
+    expect(JSON.stringify(f.calls[1].prompt)).not.toContain("request part two")
   })
 
   test("image follow-up sends the text of an image-only result instead of its JSON", async () => {
@@ -520,14 +523,18 @@ describe("trailing user messages (#7)", () => {
       await f.send(prompt)
       const resumePrompt = [...prompt, call("call1"), result("call1")]
       if (appended) resumePrompt.push(user("appended reminder"), user("appended request"))
-      // TODO: appended user messages are not delivered during pending tool-result resumption.
+      // User messages sent while the turn was open ride along with the last pending result.
       const resume = await f.model.doStream(f.options(resumePrompt))
       const collected = collectStream(resume.stream)
       expect(resume.request?.body).toBe("[tool result resumption]")
       expect(f.calls).toHaveLength(1)
       expect(f.client.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
       expect(f.client.setPromptCallback).toHaveBeenCalledTimes(1)
-      expect(f.results).toEqual([{ callId: "call1", result: "text-result", isError: false }])
+      expect(f.results).toEqual([{
+        callId: "call1",
+        result: appended ? `text-result${midRunNote("appended reminder", "appended request")}` : "text-result",
+        isError: false,
+      }])
       expect(JSON.stringify(f.results)).not.toContain("older user turn")
       expect(resume.request?.body).not.toContain("older user turn")
       f.settle()
@@ -548,6 +555,17 @@ describe("trailing user messages (#7)", () => {
       ],
     })
     const png = { data: "png-data", mediaType: "image/png" }
+
+    test("a user message sent mid-run is forwarded, the synthetic media message is not", async () => {
+      const f = pendingFixture()
+      const prompt = [user("request")]
+      await f.send(prompt)
+      await f.send([...prompt, call("call1"), mediaResult("call1"), mediaUser(png), user("also check X")])
+      expect(f.results).toEqual([{ callId: "call1", result: `${placeholder}\n${midRunNote("also check X").trimStart()}`, isError: false }])
+      const followUp = JSON.stringify(f.calls[1].prompt)
+      expect(followUp).toContain("also check X")
+      expect(followUp).not.toContain("Attached media from tool result")
+    })
 
     test("an image in the synthetic message triggers the follow-up with that image", async () => {
       const f = pendingFixture()
