@@ -197,11 +197,13 @@ describe("trailing user messages (#7)", () => {
         return { stopReason: "end_turn" }
       }),
     })
-    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, stall: { afterMs: 0 } })
+    // A loaded session keeps its kiro-cli history, so only the query is sent;
+    // a created one would get the full replay.
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, sessionId: "sess-1", stall: { afterMs: 0 } })
     const send = async (prompt: LanguageModelV3Prompt, reset = false) => {
-      await collectStream((await model.doStream(makeCallOptions(prompt,
-        reset ? { headers: { "x-session-reset": "true" } } : {},
-      ))).stream)
+      await collectStream((await model.doStream(makeCallOptions(prompt, {
+        headers: { "x-session-affinity": "trailing-users", ...(reset ? { "x-session-reset": "true" } : {}) },
+      }))).stream)
     }
     return { client, model, calls, send }
   }
@@ -322,8 +324,8 @@ describe("trailing user messages (#7)", () => {
         image ? imageUser("hello", "imgdata", "image/png") : user("hello", "second part"),
       ], true)
       expect(calls[0].prompt).toEqual([{
-        type: "text", text: `${systemBlock}\n\n<context>\nAssistant: first answer\n\nUser: first question\n</context>\n\nResume and act on the following message.\n\nhello\n${image ? "[Image: image/png]" : "second part"}`,
-      }])
+        type: "text", text: `${systemBlock}\n\n<context>\nUser: first question\n\nAssistant: first answer\n</context>\n\nResume and act on the following message.\n\nhello\n${image ? "[Image: image/png]" : "second part"}`,
+      }, ...(image ? [{ type: "image", data: "imgdata", mimeType: "image/png" }] : [])])
     })
 
     test(`user-only reset of a single message sends ${image ? "a text block and a native image block" : "one text block joining all text parts"}`, async () => {
@@ -353,7 +355,7 @@ describe("trailing user messages (#7)", () => {
       ] : [{ type: "text", text: "hello\nsecond part" }])
     })
 
-    test(`empty reset group falls back to replaying the last user message (${image ? "image" : "text"})`, async () => {
+    test(`empty reset group keeps the last user message in place and asks to continue (${image ? "image" : "text"})`, async () => {
       const { calls, send } = fixture()
       await send([
         user("previous reminder"),
@@ -361,8 +363,8 @@ describe("trailing user messages (#7)", () => {
         call("not-pending"), result("not-pending"),
       ], true)
       expect(calls[0].prompt).toEqual([{
-        type: "text", text: `<context>\nUser: previous reminder\n</context>\n\nResume and act on the following message.\n\nhello\n${image ? "[Image: image/png]" : "second part"}`,
-      }])
+        type: "text", text: `<context>\nUser: previous reminder\n\nUser: hello\n${image ? "[Image: image/png]" : "second part"}\n\nTool output:\ntext-result\n</context>\n\nResume the conversation above: continue the task from where it left off. Do not start it over.`,
+      }, ...(image ? [{ type: "image", data: "imgdata", mimeType: "image/png" }] : [])])
     })
   }
 
@@ -373,7 +375,7 @@ describe("trailing user messages (#7)", () => {
       user("reminder", "reminder part two"), { role: "system", content: "A" }, user("request"),
     ], true)
     expect(calls[0].prompt).toEqual([{
-      type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\n<context>\nUser: older task\n\nAssistant: older answer\n\nUser: older continuation\n</context>\n\nResume and act on the following message.\n\nreminder\nreminder part two${separator}request`,
+      type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\n<context>\nUser: older task\n\nUser: older continuation\n\nAssistant: older answer\n</context>\n\nResume and act on the following message.\n\nreminder\nreminder part two${separator}request`,
     }])
   })
 
@@ -388,8 +390,9 @@ describe("trailing user messages (#7)", () => {
       ] },
     ], true)
     expect(calls[0].prompt).toEqual([{
-      type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\n<context>\nUser: older task\n</context>\n\nResume and act on the following message.\n\nfirst\n[Image: image/png]${separator}[Image: image/jpeg]\nsecond\n[Image: image/gif]`,
-    }])
+      type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\n<context>\nUser: older task\n\nTool output:\ntext-result\n</context>\n\nResume and act on the following message.\n\nfirst\n[Image: image/png]${separator}[Image: image/jpeg]\nsecond\n[Image: image/gif]`,
+    }, { type: "image", data: "png-data", mimeType: "image/png" }, { type: "image", data: "jpeg-data", mimeType: "image/jpeg" },
+    { type: "image", data: "gif-data", mimeType: "image/gif" }])
   })
 
   for (const image of [false, true]) {
@@ -414,8 +417,8 @@ describe("trailing user messages (#7)", () => {
       fileUser("image/png"), user(), user("request"), user(""),
     ], true)
     expect(calls[0].prompt).toEqual([{
-      type: "text", text: `<context>\nAssistant: older answer\n\nUser: older task\n</context>\n\nResume and act on the following message.\n\nreminder${separator}[Image: image/png]${separator}request`,
-    }])
+      type: "text", text: `<context>\nUser: older task\n\nAssistant: older answer\n</context>\n\nResume and act on the following message.\n\nreminder${separator}[Image: image/png]${separator}request`,
+    }, { type: "image", data: "file-data", mimeType: "image/png" }])
   })
 
   test("single-empty and all-empty replay queries send an empty query after the history", async () => {
@@ -424,7 +427,7 @@ describe("trailing user messages (#7)", () => {
       await send([user("older task"), assistant("older answer"), ...query], true)
     }
     expect(calls.map((opts) => opts.prompt)).toEqual(Array.from({ length: 2 }, () => [{
-      type: "text", text: "<context>\nAssistant: older answer\n\nUser: older task\n</context>\n\nResume and act on the following message.\n\n",
+      type: "text", text: "<context>\nUser: older task\n\nAssistant: older answer\n</context>\n\nResume and act on the following message.\n\n",
     }]))
   })
 
@@ -647,7 +650,7 @@ describe("trailing user messages (#7)", () => {
       ], true)
       expect(calls[0].prompt).toEqual([{
         type: "text",
-        text: "<context>\nAssistant: looked at it\n\nUser: older task\n</context>\n\nResume and act on the following message.\n\nrequest",
+        text: "<context>\nUser: older task\n\nTool output:\nMedia attached in the following user message.\n\nAssistant: looked at it\n</context>\n\nResume and act on the following message.\n\nrequest",
       }])
     })
   })
@@ -1395,7 +1398,10 @@ describe("KiroACPLanguageModel", () => {
       return { promise, resolve, reject }
     }
 
-    function deliveryFixture(onPrompt?: (opts: PromptOptions, index: number) => Promise<{ stopReason: string }>) {
+    function deliveryFixture(
+      onPrompt?: (opts: PromptOptions, index: number) => Promise<{ stopReason: string }>,
+      sessionId?: string,
+    ) {
       const ledger = new InstructionDeliveryLedger()
       const calls: PromptOptions[] = []
       const cwd = createTempToolsDir()
@@ -1419,7 +1425,7 @@ describe("KiroACPLanguageModel", () => {
           return onPrompt?.(opts, calls.length - 1) ?? Promise.resolve({ stopReason: "end_turn" })
         }),
       }, ledger)
-      const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, stall: { afterMs: 0 } })
+      const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, ...(sessionId ? { sessionId } : {}), stall: { afterMs: 0 } })
       return { ledger, calls, session, client, model }
     }
 
@@ -1710,7 +1716,7 @@ describe("KiroACPLanguageModel", () => {
       await finish(model, replay)
       expect(calls[0].prompt).toEqual([{
         type: "text",
-        text: "<system_instructions>\nA\n\nB\n</system_instructions>\n\n<context>\nAssistant: first answer\n\nUser: first question\n</context>\n\nResume and act on the following message.\n\nhello",
+        text: "<system_instructions>\nA\n\nB\n</system_instructions>\n\n<context>\nUser: first question\n\nAssistant: first answer\n</context>\n\nResume and act on the following message.\n\nhello",
       }])
       await finish(model, deliveryOptions("A\n\nB"))
       expect(calls.map(carriesInstructions)).toEqual([true, false])
@@ -1718,10 +1724,11 @@ describe("KiroACPLanguageModel", () => {
       expect(client.acknowledgeInstructionDelivery).toHaveBeenCalledTimes(1)
     })
 
-    test("AC5: tool results without a pending turn fall through the ledger-aware fresh path", async () => {
-      const { calls, model } = deliveryFixture()
-      await finish(model, toolResultOptions(false))
-      await finish(model, toolResultOptions(false))
+    test("AC5: tool results without a pending turn on a loaded session fall through the ledger-aware fresh path", async () => {
+      const { calls, model } = deliveryFixture(undefined, "sess-loaded")
+      const opts = { ...toolResultOptions(false), headers: { "x-session-affinity": "aff-loaded" } }
+      await finish(model, opts)
+      await finish(model, opts)
       expect(calls.map(carriesInstructions)).toEqual([true, false])
       expect(calls[1].prompt).toEqual([{ type: "text", text: "hello" }])
     })
@@ -2783,10 +2790,11 @@ describe("KiroACPLanguageModel", () => {
   })
 
   describe("prompt extraction", () => {
-    test("sends only the last user message, skipping history and assistant messages", async () => {
+    test("a loaded session sends only the last user message, skipping history and assistant messages", async () => {
       let capturedPrompt: unknown[] = []
 
       const client = createMockClient({
+        getCwd: mock(() => createTempToolsDir()),
         prompt: mock(async (opts: PromptOptions) => {
           capturedPrompt = opts.prompt
           opts.onUpdate({
@@ -2797,7 +2805,7 @@ describe("KiroACPLanguageModel", () => {
         }),
       } as unknown as Partial<ACPClient>)
 
-      const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client })
+      const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, sessionId: "sess-loaded" })
 
       await model.doStream(
         makeCallOptions([
@@ -2807,7 +2815,7 @@ describe("KiroACPLanguageModel", () => {
             content: [{ type: "text", text: "first answer" }],
           },
           { role: "user", content: [{ type: "text", text: "follow up" }] },
-        ]),
+        ], { headers: { "x-session-affinity": "aff-loaded" } }),
       )
 
       const textContent = (capturedPrompt[0] as { text: string }).text
@@ -2846,10 +2854,11 @@ describe("KiroACPLanguageModel", () => {
       expect(textContent).toContain("<system_instructions>")
     })
 
-    test("skips tool messages — kiro-cli manages tool results in its session", async () => {
+    test("a loaded session skips tool messages — kiro-cli manages tool results in its session", async () => {
       let capturedPrompt: unknown[] = []
 
       const client = createMockClient({
+        getCwd: mock(() => createTempToolsDir()),
         prompt: mock(async (opts: PromptOptions) => {
           capturedPrompt = opts.prompt
           opts.onUpdate({
@@ -2860,7 +2869,7 @@ describe("KiroACPLanguageModel", () => {
         }),
       } as unknown as Partial<ACPClient>)
 
-      const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client })
+      const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, sessionId: "sess-loaded" })
 
       await model.doStream(
         makeCallOptions([
@@ -2888,7 +2897,7 @@ describe("KiroACPLanguageModel", () => {
             ],
           },
           { role: "user", content: [{ type: "text", text: "what was the output?" }] },
-        ]),
+        ], { headers: { "x-session-affinity": "aff-loaded" } }),
       )
 
       const textContent = (capturedPrompt[0] as { text: string }).text
@@ -6517,5 +6526,171 @@ describe("isolated subagent client idle cleanup", () => {
     expect(child.stop).not.toHaveBeenCalled()
     jest.advanceTimersByTime(1)
     expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Conversation replay on freshly created sessions
+// ---------------------------------------------------------------------------
+
+describe("conversation replay on fresh sessions", () => {
+  /** Run a doStream whose session is created by this call; return the prompt blocks sent to kiro. */
+  async function replayOf(prompt: LanguageModelV3Prompt): Promise<unknown> {
+    let capturedPrompt: unknown
+    const client = createMockClient({
+      prompt: mock(async (opts: PromptOptions) => {
+        capturedPrompt = opts.prompt
+        return { stopReason: "end_turn" }
+      }),
+    } as unknown as Partial<ACPClient>)
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client })
+    const result = await model.doStream(makeCallOptions(prompt))
+    await collectStream(result.stream)
+    return capturedPrompt
+  }
+
+  function sentText(captured: unknown): string {
+    return JSON.stringify(captured ?? [])
+  }
+
+  test("replays the task, earlier turns and tool outputs into a fresh session", async () => {
+    const sent = sentText(await replayOf([
+      { role: "system", content: "You are a test agent." },
+      { role: "user", content: [{ type: "text", text: "TASK_MARKER do the thing" }] },
+      { role: "assistant", content: [{ type: "text", text: "ASSISTANT_MARKER earlier reply" }] },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "tc-1",
+            toolName: "read",
+            output: { type: "text", value: "TOOL_MARKER result" },
+          },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "FOLLOWUP_MARKER continue" }] },
+    ]))
+    expect(sent).toContain("TASK_MARKER")
+    expect(sent).toContain("ASSISTANT_MARKER")
+    expect(sent).toContain("TOOL_MARKER")
+    expect(sent).toContain("FOLLOWUP_MARKER")
+  })
+
+  test("replays the task when the history has no assistant turn (issue #7 shape)", async () => {
+    const sent = sentText(await replayOf([
+      { role: "system", content: "You are a test agent." },
+      { role: "user", content: [{ type: "text", text: "TASK_MARKER original task" }] },
+      { role: "user", content: [{ type: "text", text: "CONT_MARKER keep going" }] },
+    ]))
+    expect(sent).toContain("TASK_MARKER")
+    expect(sent).toContain("CONT_MARKER")
+  })
+
+  test("keeps message order: each message before the replies it produced", async () => {
+    const sent = sentText(await replayOf([
+      { role: "system", content: "You are a test agent." },
+      { role: "user", content: [{ type: "text", text: "U1_MARKER" }] },
+      { role: "assistant", content: [{ type: "text", text: "A1_MARKER" }] },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "tc-1",
+            toolName: "read",
+            output: { type: "text", value: "T1_MARKER" },
+          },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: "A2_MARKER" }] },
+      { role: "user", content: [{ type: "text", text: "U2_MARKER" }] },
+    ]))
+    const order = ["U1_MARKER", "A1_MARKER", "T1_MARKER", "A2_MARKER", "U2_MARKER"].map((m) => sent.indexOf(m))
+    expect(order.every((i) => i >= 0)).toBe(true)
+    expect([...order].sort((a, b) => a - b)).toEqual(order)
+  })
+
+  test("renders tool errors and user denials instead of dropping them", async () => {
+    const sent = sentText(await replayOf([
+      { role: "system", content: "You are a test agent." },
+      { role: "user", content: [{ type: "text", text: "T" }] },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "tc-1", toolName: "bash", output: { type: "error-text", value: "ERRTEXT_MARKER failed" } },
+          { type: "tool-result", toolCallId: "tc-2", toolName: "bash", output: { type: "error-json", value: { code: "ERRJSON_MARKER" } } },
+          { type: "tool-result", toolCallId: "tc-3", toolName: "write", output: { type: "execution-denied", reason: "DENIED_MARKER user said no" } },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "next" }] },
+    ]))
+    expect(sent).toContain("Tool error")
+    expect(sent).toContain("ERRTEXT_MARKER")
+    expect(sent).toContain("ERRJSON_MARKER")
+    expect(sent).toContain("Tool call denied")
+    expect(sent).toContain("DENIED_MARKER")
+  })
+
+  test("keeps the current message's images in the replay", async () => {
+    const captured = await replayOf([
+      { role: "system", content: "You are a test agent." },
+      { role: "user", content: [{ type: "text", text: "U1" }] },
+      { role: "assistant", content: [{ type: "text", text: "A1" }] },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "CUR_MARKER look at this" },
+          { type: "file", data: "aW1n", mediaType: "image/png" },
+        ],
+      },
+    ])
+    const blocks = (captured ?? []) as Array<{ type: string }>
+    expect(sentText(captured)).toContain("CUR_MARKER")
+    expect(blocks.some((b) => b.type === "image")).toBe(true)
+  })
+
+  test("joins a turn midway: keeps the task in place and asks to continue", async () => {
+    const sent = sentText(await replayOf([
+      { role: "system", content: "You are a test agent." },
+      { role: "user", content: [{ type: "text", text: "TASK_MARKER do the thing" }] },
+      { role: "assistant", content: [{ type: "text", text: "A1_MARKER step one" }] },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "tc-1", toolName: "bash", output: { type: "text", value: "T1_MARKER" } },
+        ],
+      },
+    ]))
+    const order = ["TASK_MARKER", "A1_MARKER", "T1_MARKER"].map((m) => sent.indexOf(m))
+    expect(order.every((i) => i >= 0)).toBe(true)
+    expect([...order].sort((a, b) => a - b)).toEqual(order)
+    expect(sent.split("TASK_MARKER").length).toBe(2)
+    expect(sent).toContain("continue the task from where it left off")
+    expect(sent).not.toContain("Resume and act on the following message")
+  })
+
+  test("leaves OpenCode's synthetic media message out of the replay", async () => {
+    const sent = sentText(await replayOf([
+      { role: "system", content: "You are a test agent." },
+      { role: "user", content: [{ type: "text", text: "TASK_MARKER" }] },
+      { role: "assistant", content: [{ type: "text", text: "A1_MARKER" }] },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "tc-1", toolName: "read", output: { type: "text", value: "Image read successfully" } },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Attached media from tool result:" },
+          { type: "file", data: "aW1n", mediaType: "image/png" },
+        ],
+      },
+    ]))
+    expect(sent).toContain("TASK_MARKER")
+    expect(sent).not.toContain("Attached media from tool result:")
+    expect(sent).toContain("continue the task from where it left off")
   })
 })

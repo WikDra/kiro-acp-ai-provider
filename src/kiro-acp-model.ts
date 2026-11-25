@@ -4,6 +4,7 @@ import type {
   LanguageModelV3Content,
   LanguageModelV3FinishReason,
   LanguageModelV3FunctionTool,
+  LanguageModelV3Message,
   LanguageModelV3GenerateResult,
   LanguageModelV3ProviderTool,
   LanguageModelV3StreamPart,
@@ -515,6 +516,12 @@ function userQueryIndexes(prompt: LanguageModelV3Prompt): number[] {
   return indexes.length > 0 ? indexes : lastUserIndex === undefined ? [] : [lastUserIndex]
 }
 
+function hasReplayableHistory(prompt: LanguageModelV3Prompt): boolean {
+  const queryIndexes = new Set(userQueryIndexes(prompt))
+  return prompt.some((message, index) =>
+    message.role !== "system" && !queryIndexes.has(index) && !isToolMediaMessage(prompt, index))
+}
+
 // kiro-cli keeps assistant/tool history; only fresh user messages belong in the query.
 function extractPrompt(prompt: LanguageModelV3Prompt): {
   systemPrompt: string | undefined
@@ -566,9 +573,31 @@ function extractPrompt(prompt: LanguageModelV3Prompt): {
 function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
-  let lastUserMessage = ""
-  const queryIndexes = new Set(userQueryIndexes(prompt))
+  const queryIndexes = userQueryIndexes(prompt)
+  // When the prompt ends with tool results, the fallback query is the task the
+  // replies below already answer. It stays in place and the model is told to
+  // continue, instead of being handed the task again after its own progress.
+  const midTurn = queryIndexes.length > 0 && prompt
+    .slice(queryIndexes[0] + 1)
+    .some((m) => m.role === "assistant" || m.role === "tool")
+  const queryOnly = new Set(midTurn ? [] : queryIndexes)
   const queryMessages: string[] = []
+
+  const renderUser = (message: Extract<LanguageModelV3Message, { role: "user" }>): string => {
+    const parts: string[] = []
+    for (const part of message.content) {
+      if (part.type === "text") {
+        parts.push(part.text)
+        continue
+      }
+      if (part.type === "file" && isImageMediaType(part.mediaType)) {
+        parts.push(`[Image: ${normalizeMediaType(part.mediaType)}]`)
+      } else if (part.type === "file") {
+        parts.push(`[File: ${part.mediaType}]`)
+      }
+    }
+    return parts.join("\n")
+  }
 
   for (const [index, message] of prompt.entries()) {
     if (message.role === "system") {
@@ -576,27 +605,14 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
       continue
     }
 
+    // User messages are history like any other and stay where they stand:
+    // deferring each one to the next flushed the task below the replies it
+    // produced. Only the trailing user messages are the query, appended at the end.
     if (message.role === "user") {
       if (isToolMediaMessage(prompt, index)) continue
-      // Flush previous user message to history (if any)
-      if (lastUserMessage) {
-        historyParts.push(`User: ${lastUserMessage}`)
-      }
-      lastUserMessage = ""
-      const parts: string[] = []
-      for (const part of message.content) {
-        if (part.type === "text") {
-          parts.push(part.text)
-          continue
-        }
-        if (part.type === "file" && isImageMediaType(part.mediaType)) {
-          parts.push(`[Image: ${normalizeMediaType(part.mediaType)}]`)
-        } else if (part.type === "file") {
-          parts.push(`[File: ${part.mediaType}]`)
-        }
-      }
-      if (queryIndexes.has(index)) queryMessages.push(parts.join("\n"))
-      else lastUserMessage = parts.join("\n")
+      const text = renderUser(message)
+      if (queryOnly.has(index)) queryMessages.push(text)
+      else if (text) historyParts.push(`User: ${text}`)
       continue
     }
 
@@ -615,9 +631,51 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
       continue
     }
 
-    // Skip tool-result messages entirely — they reference tool names
-    // and outputs that could mislead the model about available tools.
+    // Tool results carry the evidence the model already gathered; a session
+    // that starts empty must not lose them. Tool names stay out of the replay
+    // (anti-priming, as above), and failures and refusals keep their own
+    // labels so a new session does not retry what already failed or was
+    // denied. Media in tool output degrades to a placeholder.
     if (message.role === "tool") {
+      for (const part of message.content) {
+        if (part.type !== "tool-result") continue
+        const output = part.output
+        let label = "Tool output"
+        let text = ""
+        switch (output.type) {
+          case "text":
+            text = output.value
+            break
+          case "json":
+            text = JSON.stringify(output.value)
+            break
+          case "content": {
+            const chunks: string[] = []
+            for (const block of output.value) {
+              if (block.type === "text") {
+                chunks.push(block.text)
+              } else if (block.type === "image-data") {
+                chunks.push(`[Image: ${block.mediaType}]`)
+              }
+            }
+            text = chunks.join("\n")
+            break
+          }
+          case "error-text":
+            label = "Tool error"
+            text = output.value
+            break
+          case "error-json":
+            label = "Tool error"
+            text = JSON.stringify(output.value)
+            break
+          case "execution-denied":
+            label = "Tool call denied by the user"
+            text = output.reason ?? ""
+            break
+        }
+        historyParts.push(text ? `${label}:\n${text}` : `${label}: (no output)`)
+      }
       continue
     }
   }
@@ -633,7 +691,9 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
     sections.push(`<context>\n${historyParts.join("\n\n")}\n</context>`)
   }
 
-  sections.push(`Resume and act on the following message.\n\n${joinUserMessageText(queryMessages)}`)
+  sections.push(midTurn
+    ? "Resume the conversation above: continue the task from where it left off. Do not start it over."
+    : `Resume and act on the following message.\n\n${joinUserMessageText(queryMessages)}`)
 
   return sections.join("\n\n")
 }
@@ -817,7 +877,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private async acquireSession(
     tools?: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool>,
     affinityId?: string,
-  ): Promise<ACPSession> {
+  ): Promise<{ session: ACPSession; created: boolean }> {
     // Write tools BEFORE creating the session so the MCP bridge
     // has them from the very first `tools/list` query.
     let toolsFilePath: string | undefined
@@ -855,7 +915,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames })
           }
           persistSession(this.client.getCwd(), sessionId, affinityId)
-          return loaded
+          return { session: loaded, created: false }
         } catch (err) {
           // Fall through to persisted session or create new
         }
@@ -873,7 +933,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames })
             }
             persistSession(this.client.getCwd(), sessionId, affinityId)
-            return session
+            return { session, created: false }
           }
         } catch (err: unknown) {
           // Fall through to create new session
@@ -902,7 +962,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       persistSession(this.client.getCwd(), session.sessionId, affinityId)
     }
 
-    return session
+    return { session, created: true }
   }
 
   /**
@@ -1010,7 +1070,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Rehydration is not tied to a request; use the affinity last seen by this model,
     // captured once so a concurrent doStream() cannot change it mid-flight.
     const affinityId = this.currentAffinityId
-    const session = await this.acquireSession(undefined, affinityId)
+    const { session } = await this.acquireSession(undefined, affinityId)
 
     try {
       await this.client.prompt({
@@ -2118,7 +2178,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
     reset = false,
   ): Promise<LanguageModelV3StreamResult> {
-    const session = await this.acquireSession(options.tools, affinityFromOptions(options))
+    const { session, created } = await this.acquireSession(options.tools, affinityFromOptions(options))
     await this.ensureModel(session)
     await this.ensureEffort(session, this.resolveRequestedEffort(options))
 
@@ -2126,13 +2186,21 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let deliversInstructions = false
     let promptBlocks: ContentBlock[]
 
-    const hasHistory = reset && options.prompt.some(
-      (m) => m.role === "assistant" || m.role === "tool",
-    )
+    // A freshly created kiro session has no history of its own, and a reset
+    // one is about to lose it: both must carry the full conversation. A
+    // loaded session keeps its history in kiro-cli, so only the incremental
+    // parts go over the wire there. Everything except system messages and the
+    // query counts as history, including the assistant and tool messages of a
+    // turn that a fresh session joins midway.
+    const hasHistory = (reset || created) && hasReplayableHistory(options.prompt)
 
     if (hasHistory) {
       const compositeText = formatConversationReplay(options.prompt)
-      promptBlocks = [{ type: "text", text: compositeText }]
+      // The replay renders images as placeholders; carry the current
+      // message's image blocks alongside so the model still sees what the
+      // user just attached.
+      const imageBlocks = userParts.filter((p) => p.type === "image")
+      promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks]
       deliversInstructions = !!systemPrompt
     } else {
       deliversInstructions = !!systemPrompt && this.client.needsInstructions(
