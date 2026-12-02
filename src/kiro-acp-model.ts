@@ -461,6 +461,18 @@ function debugLogEffortFailure(
   }
 }
 
+// OpenCode strips images from tool results and re-attaches them in a synthetic
+// user message right after the tool messages; the result text points to it.
+const TOOL_MEDIA_MESSAGE_TEXT = "Attached media from tool result:"
+const TOOL_MEDIA_RESULT_TEXT = "Media attached in the following user message."
+
+function isToolMediaMessage(prompt: LanguageModelV3Prompt, index: number): boolean {
+  const message = prompt[index]
+  if (message.role !== "user" || prompt[index - 1]?.role !== "tool") return false
+  const first = message.content[0]
+  return first?.type === "text" && first.text === TOOL_MEDIA_MESSAGE_TEXT
+}
+
 /**
  * Extract system prompt and latest user message from a LanguageModelV3Prompt.
  *
@@ -474,13 +486,14 @@ function extractPrompt(prompt: LanguageModelV3Prompt): {
   const systemParts: string[] = []
   let lastUserParts: ContentBlock[] = []
 
-  for (const message of prompt) {
+  for (const [index, message] of prompt.entries()) {
     if (message.role === "system") {
       systemParts.push(message.content)
       continue
     }
 
     if (message.role === "user") {
+      if (isToolMediaMessage(prompt, index)) continue
       const parts: ContentBlock[] = []
       for (const part of message.content) {
         if (part.type === "text") {
@@ -520,13 +533,14 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
   const historyParts: string[] = []
   let lastUserMessage = ""
 
-  for (const message of prompt) {
+  for (const [index, message] of prompt.entries()) {
     if (message.role === "system") {
       systemParts.push(message.content)
       continue
     }
 
     if (message.role === "user") {
+      if (isToolMediaMessage(prompt, index)) continue
       // Flush previous user message to history (if any)
       if (lastUserMessage) {
         historyParts.push(`User: ${lastUserMessage}`)
@@ -1045,7 +1059,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // -------------------------------------------------------------------------
 
   /**
-   * Extract tool results from `role: "tool"` messages in the prompt.
+   * Extract tool results from `role: "tool"` messages in the prompt. Images in
+   * OpenCode's synthetic media message are attached to the preceding run's results.
    */
   private extractToolResults(prompt: LanguageModelV3Prompt): Array<{
     toolCallId: string
@@ -1059,9 +1074,36 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       result: string
       content?: IPCContentBlock[]
     }> = []
+    let runStart = 0
 
-    for (const message of prompt) {
+    for (const [index, message] of prompt.entries()) {
+      if (message.role === "user") {
+        if (!isToolMediaMessage(prompt, index)) continue
+
+        const mediaBlocks: IPCContentBlock[] = []
+        for (const part of message.content) {
+          if (part.type === "file" && isImageMediaType(part.mediaType)) {
+            mediaBlocks.push({
+              type: "image",
+              data: toBase64Data(part.data),
+              mimeType: normalizeMediaType(part.mediaType),
+            })
+          }
+        }
+
+        // OpenCode loses which result each image came from. Use the one result
+        // that carries its placeholder text, otherwise the run's last result.
+        const run = results.slice(runStart)
+        const marked = run.filter((r) => r.result === TOOL_MEDIA_RESULT_TEXT)
+        const target = marked.length === 1 ? marked[0] : run[run.length - 1]
+        if (target && mediaBlocks.length > 0) {
+          target.content = [...(target.content ?? [{ type: "text", text: target.result }]), ...mediaBlocks]
+        }
+        continue
+      }
+
       if (message.role !== "tool") continue
+      if (prompt[index - 1]?.role !== "tool") runStart = results.length
 
       for (const part of message.content) {
         if (part.type !== "tool-result") continue
@@ -2041,7 +2083,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private async resumeWithToolResults(
     sessionId: string,
-    toolResults: Array<{
+    allToolResults: Array<{
       toolCallId: string
       toolName: string
       result: string
@@ -2053,6 +2095,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (!turn) {
       throw new Error(`No pending turn for session ${sessionId}`)
     }
+
+    // The prompt carries every earlier round's results too; only the ones this
+    // turn is waiting on may be sent or trigger the image follow-up.
+    const toolResults = allToolResults.filter((r) => turn.pendingToolCalls.has(r.toolCallId))
 
     // Check if any tool results contain images
     const hasImages = toolResults.some(r => r.content?.some(b => b.type === "image"))
@@ -2165,8 +2211,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // Extract the original user request for context in the follow-up
     let lastUserText = ""
-    for (const msg of options.prompt) {
-      if (msg.role === "user") {
+    for (const [index, msg] of options.prompt.entries()) {
+      if (msg.role === "user" && !isToolMediaMessage(options.prompt, index)) {
         for (const part of msg.content) {
           if (part.type === "text") {
             lastUserText = part.text
